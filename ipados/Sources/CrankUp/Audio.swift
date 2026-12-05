@@ -12,8 +12,9 @@ struct AudioPort: Identifiable, Hashable {
     init(id: String, name: String, type: AVAudioSession.Port, channels: Int) {
         self.id = id; self.name = name; self.type = type; self.channels = max(1, channels)
     }
-    init(_ port: AVAudioSessionPortDescription) {
-        self.init(id: port.uid, name: port.portName, type: port.portType, channels: port.channels?.count ?? 1)
+    /// `channels` overrides the port's own description, which iPadOS fills in only while the port is routed.
+    init(_ port: AVAudioSessionPortDescription, channels: Int? = nil) {
+        self.init(id: port.uid, name: port.portName, type: port.portType, channels: channels ?? port.channels?.count ?? 1)
     }
 
     var isBuiltIn: Bool { [.builtInMic, .builtInSpeaker, .builtInReceiver].contains(type) }
@@ -35,6 +36,9 @@ struct AudioPort: Identifiable, Hashable {
 struct AudioChoice: Codable, Equatable {
     var inputUID = ""
     var inputChannel = 0
+    /// True once the guitar channel was picked by hand; until then it follows the interface's guitar input.
+    /// Optional, so settings saved before it existed still decode.
+    var channelPicked: Bool? = nil
     var outputPair = 0
     var frames = 64
 }
@@ -59,6 +63,9 @@ struct AudioChoice: Codable, Equatable {
     @ObservationIgnored private var uploaded: [Int32: UUID] = [:]
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    /// Channels of each input, learnt while it was the routed input: `availableInputs` alone
+    /// reports one channel, or none, for an interface such as the Scarlett Solo.
+    @ObservationIgnored private var channelCounts: [String: Int] = [:]
 
     var inputPort: AudioPort? { inputs.first { $0.id == choice.inputUID } }
     private var session: AVAudioSession { .sharedInstance() }
@@ -72,14 +79,50 @@ struct AudioChoice: Codable, Equatable {
 
     func refreshDevices() {
         try? prepareSession()
-        inputs = (session.availableInputs ?? []).map(AudioPort.init)
-        outputs = session.currentRoute.outputs.map(AudioPort.init)
+        let available = session.availableInputs ?? []
         // Prefer an interface or guitar adapter over the built-in microphone.
-        if inputPort == nil, let pick = inputs.first(where: { $0.type != .builtInMic }) ?? inputs.first {
-            choice.inputUID = pick.id
-            choice.inputChannel = Audio.guitarChannel(pick)
+        if !available.contains(where: { $0.uid == choice.inputUID }),
+           let pick = available.first(where: { $0.portType != .builtInMic }) ?? available.first {
+            choice.inputUID = pick.uid
+            choice.channelPicked = nil
         }
-        if let port = inputPort, choice.inputChannel >= port.channels { choice.inputChannel = 0 }
+        outputs = currentOutputs()
+        measure(choice.inputUID)
+        inputs = available.map { AudioPort($0, channels: channelCounts[$0.uid]) }
+        // Once the channels are known, the guitar channel follows the interface unless it was picked by hand.
+        if let port = inputPort, let known = channelCounts[port.id], choice.channelPicked != true || choice.inputChannel >= known {
+            choice.inputChannel = Audio.guitarChannel(port)
+        }
+    }
+
+    /// Learns the channels of an input chosen in Settings, so its channel buttons can show.
+    @discardableResult func inspect(_ uid: String) -> AudioPort? {
+        measure(uid)
+        inputs = (session.availableInputs ?? []).map { AudioPort($0, channels: channelCounts[$0.uid]) }
+        return inputs.first { $0.id == uid }
+    }
+
+    /// Routes the input, opens all of its channels and notes how many there are. While monitoring
+    /// runs, the route is never changed: only the input in use is read.
+    private func measure(_ uid: String) {
+        guard !uid.isEmpty, AVAudioApplication.shared.recordPermission == .granted else { return }
+        if !running {
+            guard let port = session.availableInputs?.first(where: { $0.uid == uid }) else { return }
+            try? session.setPreferredInput(port)
+            guard (try? session.setActive(true)) != nil else { return }
+            if session.isInputAvailable { try? session.setPreferredInputNumberOfChannels(session.maximumInputNumberOfChannels) }
+        }
+        if let routed = session.currentRoute.inputs.first, routed.uid == uid {
+            channelCounts[uid] = max(1, routed.channels?.count ?? 0, session.inputNumberOfChannels, session.maximumInputNumberOfChannels)
+        }
+        outputs = currentOutputs()
+        if !running { deactivate() }
+    }
+
+    private func currentOutputs() -> [AudioPort] {
+        session.currentRoute.outputs.enumerated().map { i, port in
+            AudioPort(port, channels: i == 0 ? max(port.channels?.count ?? 0, session.maximumOutputNumberOfChannels) : nil)
+        }
     }
 
     /// Scarlett Solo 3rd gen and most two-input interfaces put the instrument jack on input 2.
@@ -102,7 +145,7 @@ struct AudioChoice: Codable, Equatable {
             deactivate()
             return false
         }
-        outputs = session.currentRoute.outputs.map(AudioPort.init)
+        outputs = currentOutputs()
         let route = session.currentRoute
         let input = session.isInputAvailable ? route.inputs.first : nil
         #if !targetEnvironment(simulator)

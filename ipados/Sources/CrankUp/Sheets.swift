@@ -217,14 +217,22 @@ struct SettingsSheet: View {
                     if audio.inputs.isEmpty {
                         note("No audio input. Connect an audio interface or a guitar adapter.")
                     }
+                    if !snapshot && AVAudioApplication.shared.recordPermission == .denied {
+                        note("iPadOS shows the inputs of your interface only once CrankUp may use audio input. Allow it in Settings → Apps → CrankUp → Microphone.")
+                    }
                     ForEach(audio.inputs) { port in
                         ChoiceRow(selected: port.id == choice.inputUID, action: {
-                            choice.inputUID = port.id; choice.inputChannel = Audio.guitarChannel(port)
+                            choice.inputUID = port.id
+                            choice.channelPicked = nil
+                            choice.inputChannel = Audio.guitarChannel(audio.inspect(port.id) ?? port)
                         }) { device(port, noun: "input") }
                         // Channel choice sits right under the selected device.
                         if port.id == choice.inputUID, port.channels > 1 {
-                            Chips(options: (1...min(port.channels, 16)).map { "IN \($0)" }, selected: choice.inputChannel) { choice.inputChannel = $0 }
-                                .padding(.leading, 42).padding(.vertical, 4)
+                            Chips(options: (1...min(port.channels, 16)).map { "IN \($0)" }, selected: choice.inputChannel) {
+                                choice.inputChannel = $0
+                                choice.channelPicked = true
+                            }
+                            .padding(.leading, 42).padding(.vertical, 4)
                         }
                     }
                 }
@@ -238,6 +246,12 @@ struct SettingsSheet: View {
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.raised))
                         if port.channels > 2 {
                             Chips(options: stride(from: 0, to: min(port.channels, 16) - 1, by: 2).map { "\($0 + 1)/\($0 + 2)" }, selected: choice.outputPair) { choice.outputPair = $0 }
+                                .padding(.leading, 42).padding(.vertical, 4)
+                        }
+                        // iPadOS gives the whole output to an interface with outputs; an app cannot move it
+                        // to the iPad speaker while the interface's input is in use.
+                        if [.usbAudio, .lineOut].contains(port.type) {
+                            note("While \(port.name) is connected, iPadOS plays through it, not the iPad speaker. Plug headphones or powered speakers into its outputs.")
                                 .padding(.leading, 42).padding(.vertical, 4)
                         }
                     }
@@ -271,7 +285,21 @@ struct SettingsSheet: View {
             Button("Cancel") { dismiss() }.buttonStyle(Pill(kind: .plain)).keyboardShortcut(.cancelAction)
             Button("Apply") { apply() }.buttonStyle(Pill(kind: .ink)).keyboardShortcut(.defaultAction)
         }
-        .onAppear { if !snapshot { audio.refreshDevices() }; choice = audio.choice }
+        .onAppear {
+            guard !snapshot else { choice = audio.choice; return }
+            audio.refreshDevices()
+            choice = audio.choice
+            // The channels of an interface are visible only with audio input allowed, so ask here.
+            if AVAudioApplication.shared.recordPermission == .undetermined {
+                AVAudioApplication.requestRecordPermission { granted in
+                    DispatchQueue.main.async {
+                        guard granted else { return }
+                        audio.refreshDevices()
+                        choice = audio.choice
+                    }
+                }
+            }
+        }
     }
 
     private func section<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {

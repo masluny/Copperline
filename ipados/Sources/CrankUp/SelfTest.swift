@@ -83,6 +83,14 @@ enum SelfTest {
         let legacy = String(decoding: tone.xml(), as: UTF8.self)
             .replacingOccurrences(of: "<crankup", with: "<copperline").replacingOccurrences(of: "</crankup>", with: "</copperline>")
         check((try? Rig.read(Data(legacy.utf8)))?.pedals.count == tone.pedals.count, "Copperline preset opens")
+        // Audio settings saved before the hand-picked flag existed still load, and follow the interface.
+        let saved = Data(#"{"inputUID":"solo","inputChannel":0,"outputPair":0,"frames":64}"#.utf8)
+        if let old = try? JSONDecoder().decode(AudioChoice.self, from: saved) {
+            check(old.inputUID == "solo" && old.channelPicked == nil, "audio settings from 1.0 load")
+        } else { check(false, "audio settings from 1.0 load") }
+        check((try? JSONDecoder().decode(AudioChoice.self, from: Data(#"{"inputUID":"solo","inputChannel":1,"outputPair":0,"speaker":true,"frames":64}"#.utf8))) != nil, "audio settings with the old speaker choice load")
+        let solo = AudioPort(id: "solo", name: "Scarlett Solo USB", type: .usbAudio, channels: 2)
+        check(Audio.guitarChannel(solo) == 1, "Scarlett Solo guitar on IN 2")
         // Drag and drop on the signal path.
         let studio = Studio(restore: false)
         studio.load(Rig(name: "Order", master: -6, pedals: [Pedal(kind: 0), Pedal(kind: 1), Pedal(kind: 2), Pedal(kind: 3)]))
